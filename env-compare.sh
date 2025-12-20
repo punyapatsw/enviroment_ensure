@@ -545,14 +545,20 @@ compare_3way_configmap() {
     if [[ "$data_sit" != "$data_stg" || "$data_stg" != "$data_nft" ]]; then
         log_diff "ConfigMap data mismatch: $cm_name"
         
-        # Extract only the keys that differ
-        local all_keys=$(echo "$data_sit $data_stg $data_nft" | jq -s 'map(keys) | add | unique | .[]' 2>/dev/null | tr -d '"')
+        # Extract unique keys from all three environments
+        local keys_sit=$(echo "$data_sit" | jq -r 'keys[]' 2>/dev/null)
+        local keys_stg=$(echo "$data_stg" | jq -r 'keys[]' 2>/dev/null)
+        local keys_nft=$(echo "$data_nft" | jq -r 'keys[]' 2>/dev/null)
+        local all_keys=$(echo -e "${keys_sit}\n${keys_stg}\n${keys_nft}" | sort -u)
+        
         local diff_sit="" diff_stg="" diff_nft=""
         
-        for key in $all_keys; do
-            local val_sit=$(echo "$data_sit" | jq -r ".\"$key\" // empty" 2>/dev/null)
-            local val_stg=$(echo "$data_stg" | jq -r ".\"$key\" // empty" 2>/dev/null)
-            local val_nft=$(echo "$data_nft" | jq -r ".\"$key\" // empty" 2>/dev/null)
+        while IFS= read -r key; do
+            [[ -z "$key" ]] && continue
+            # Get values and compact to single line
+            local val_sit=$(echo "$data_sit" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
+            local val_stg=$(echo "$data_stg" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
+            local val_nft=$(echo "$data_nft" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
             
             # Only include keys that differ
             if [[ "$val_sit" != "$val_stg" || "$val_stg" != "$val_nft" ]]; then
@@ -563,7 +569,7 @@ compare_3way_configmap() {
                 diff_stg+="$key=$val_stg"
                 diff_nft+="$key=$val_nft"
             fi
-        done
+        done <<< "$all_keys"
         
         record_result "$deploy_name" "configmap" "$diff_sit" "$diff_stg" "$diff_nft"
         if [[ "$VERBOSE" == true ]]; then
@@ -619,14 +625,20 @@ compare_3way_secret() {
     if [[ "$features_sit" != "$features_stg" || "$features_stg" != "$features_nft" ]]; then
         log_diff "Secret feature flags mismatch: $secret_name"
         
-        # Extract only the keys that differ
-        local all_keys=$(echo "$features_sit $features_stg $features_nft" | jq -s 'map(if type == "object" then keys else [] end) | add | unique | .[]' 2>/dev/null | tr -d '"')
+        # Extract unique keys from all three environments
+        local keys_sit=$(echo "$features_sit" | jq -r 'if type == "object" then keys[] else empty end' 2>/dev/null)
+        local keys_stg=$(echo "$features_stg" | jq -r 'if type == "object" then keys[] else empty end' 2>/dev/null)
+        local keys_nft=$(echo "$features_nft" | jq -r 'if type == "object" then keys[] else empty end' 2>/dev/null)
+        local all_keys=$(echo -e "${keys_sit}\n${keys_stg}\n${keys_nft}" | sort -u)
+        
         local diff_sit="" diff_stg="" diff_nft=""
         
-        for key in $all_keys; do
-            local val_sit=$(echo "$features_sit" | jq -r ".\"$key\" // empty" 2>/dev/null)
-            local val_stg=$(echo "$features_stg" | jq -r ".\"$key\" // empty" 2>/dev/null)
-            local val_nft=$(echo "$features_nft" | jq -r ".\"$key\" // empty" 2>/dev/null)
+        while IFS= read -r key; do
+            [[ -z "$key" ]] && continue
+            # Get values and compact to single line
+            local val_sit=$(echo "$features_sit" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
+            local val_stg=$(echo "$features_stg" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
+            local val_nft=$(echo "$features_nft" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
             
             # Only include keys that differ
             if [[ "$val_sit" != "$val_stg" || "$val_stg" != "$val_nft" ]]; then
@@ -637,7 +649,7 @@ compare_3way_secret() {
                 diff_stg+="$key=$val_stg"
                 diff_nft+="$key=$val_nft"
             fi
-        done
+        done <<< "$all_keys"
         
         record_result "$deploy_name" "secret" "$diff_sit" "$diff_stg" "$diff_nft"
         if [[ "$VERBOSE" == true ]]; then
@@ -689,13 +701,18 @@ compare_2way_hpa() {
     if [[ "$spec_nft" != "$spec_uat" ]]; then
         log_diff "HPA spec mismatch: $hpa_name (nft vs uat)"
         
-        # Extract only the keys that differ
-        local all_keys=$(echo "$spec_nft $spec_uat" | jq -s 'map(keys) | add | unique | .[]' 2>/dev/null | tr -d '"')
+        # Extract unique keys from both environments
+        local keys_nft=$(echo "$spec_nft" | jq -r 'keys[]' 2>/dev/null)
+        local keys_uat=$(echo "$spec_uat" | jq -r 'keys[]' 2>/dev/null)
+        local all_keys=$(echo -e "${keys_nft}\n${keys_uat}" | sort -u)
+        
         local diff_nft="" diff_uat=""
         
-        for key in $all_keys; do
-            local val_nft=$(echo "$spec_nft" | jq -r ".\"$key\" // empty" 2>/dev/null)
-            local val_uat=$(echo "$spec_uat" | jq -r ".\"$key\" // empty" 2>/dev/null)
+        while IFS= read -r key; do
+            [[ -z "$key" ]] && continue
+            # Get values and compact to single line
+            local val_nft=$(echo "$spec_nft" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
+            local val_uat=$(echo "$spec_uat" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
             
             # Only include keys that differ
             if [[ "$val_nft" != "$val_uat" ]]; then
@@ -704,7 +721,7 @@ compare_2way_hpa() {
                 diff_nft+="$key=$val_nft"
                 diff_uat+="$key=$val_uat"
             fi
-        done
+        done <<< "$all_keys"
         
         record_result "$deploy_name" "hpa" "N/A" "N/A" "$diff_nft" "$diff_uat"
         if [[ "$VERBOSE" == true ]]; then
