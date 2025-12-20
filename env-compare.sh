@@ -38,7 +38,7 @@ DEFAULT_EXCLUDE=""                # Comma-separated deployments to exclude
 DEFAULT_OUTPUT="table"            # Output format: table, json, csv
 DEFAULT_VERBOSE=false             # Verbose mode
 DEFAULT_CSV_DELIMITER=","         # CSV delimiter
-DEFAULT_CSV_QUOTE=""              # CSV quote character
+DEFAULT_CSV_QUOTE="'"              # CSV quote character (use ' to handle commas in values)
 
 # =============================================================================
 # GLOBALS
@@ -486,10 +486,10 @@ compare_3way_images() {
         local tag_stg=$(extract_image_tag "$image_stg")
         local tag_nft=$(extract_image_tag "$image_nft")
         
-        record_result "$deploy_name" "deployment:$container_name" "$tag_sit" "$tag_stg" "$tag_nft"
-        
         if [[ "$tag_sit" != "$tag_stg" || "$tag_stg" != "$tag_nft" ]]; then
             has_diff=true
+            # Only record to CSV when there's a diff
+            record_result "$deploy_name" "deployment:$container_name" "$tag_sit" "$tag_stg" "$tag_nft"
             log_diff "Image mismatch in $deploy_name/$container_name: sit=$tag_sit | stg=$tag_stg | nft=$tag_nft"
             if [[ "$VERBOSE" == true ]]; then
                 echo -e "    ${MAGENTA}sit:${NC} $image_sit"
@@ -544,11 +544,28 @@ compare_3way_configmap() {
     # Compare data across all 3 clusters
     if [[ "$data_sit" != "$data_stg" || "$data_stg" != "$data_nft" ]]; then
         log_diff "ConfigMap data mismatch: $cm_name"
-        # For CSV, show actual values (compact to single line)
-        local sit_compact=$(echo "$data_sit" | tr '\n' ' ' | sed 's/  */ /g')
-        local stg_compact=$(echo "$data_stg" | tr '\n' ' ' | sed 's/  */ /g')
-        local nft_compact=$(echo "$data_nft" | tr '\n' ' ' | sed 's/  */ /g')
-        record_result "$deploy_name" "configmap" "$sit_compact" "$stg_compact" "$nft_compact"
+        
+        # Extract only the keys that differ
+        local all_keys=$(echo "$data_sit $data_stg $data_nft" | jq -s 'map(keys) | add | unique | .[]' 2>/dev/null | tr -d '"')
+        local diff_sit="" diff_stg="" diff_nft=""
+        
+        for key in $all_keys; do
+            local val_sit=$(echo "$data_sit" | jq -r ".\"$key\" // empty" 2>/dev/null)
+            local val_stg=$(echo "$data_stg" | jq -r ".\"$key\" // empty" 2>/dev/null)
+            local val_nft=$(echo "$data_nft" | jq -r ".\"$key\" // empty" 2>/dev/null)
+            
+            # Only include keys that differ
+            if [[ "$val_sit" != "$val_stg" || "$val_stg" != "$val_nft" ]]; then
+                [[ -n "$diff_sit" ]] && diff_sit+="; "
+                [[ -n "$diff_stg" ]] && diff_stg+="; "
+                [[ -n "$diff_nft" ]] && diff_nft+="; "
+                diff_sit+="$key=$val_sit"
+                diff_stg+="$key=$val_stg"
+                diff_nft+="$key=$val_nft"
+            fi
+        done
+        
+        record_result "$deploy_name" "configmap" "$diff_sit" "$diff_stg" "$diff_nft"
         if [[ "$VERBOSE" == true ]]; then
             echo -e "    ${CYAN}sit vs stg:${NC}"
             diff <(echo "$data_sit") <(echo "$data_stg") | head -20 | sed 's/^/        /' || true
@@ -558,7 +575,7 @@ compare_3way_configmap() {
         return 1
     fi
     
-    record_result "$deploy_name" "configmap" "OK" "OK" "OK"
+    # Don't record OK results - only diffs go to CSV
     return 0
 }
 
@@ -601,11 +618,28 @@ compare_3way_secret() {
     # Compare features across all 3 clusters
     if [[ "$features_sit" != "$features_stg" || "$features_stg" != "$features_nft" ]]; then
         log_diff "Secret feature flags mismatch: $secret_name"
-        # For CSV, show actual values (compact to single line)
-        local sit_compact=$(echo "$features_sit" | tr '\n' ' ' | sed 's/  */ /g')
-        local stg_compact=$(echo "$features_stg" | tr '\n' ' ' | sed 's/  */ /g')
-        local nft_compact=$(echo "$features_nft" | tr '\n' ' ' | sed 's/  */ /g')
-        record_result "$deploy_name" "secret" "$sit_compact" "$stg_compact" "$nft_compact"
+        
+        # Extract only the keys that differ
+        local all_keys=$(echo "$features_sit $features_stg $features_nft" | jq -s 'map(if type == "object" then keys else [] end) | add | unique | .[]' 2>/dev/null | tr -d '"')
+        local diff_sit="" diff_stg="" diff_nft=""
+        
+        for key in $all_keys; do
+            local val_sit=$(echo "$features_sit" | jq -r ".\"$key\" // empty" 2>/dev/null)
+            local val_stg=$(echo "$features_stg" | jq -r ".\"$key\" // empty" 2>/dev/null)
+            local val_nft=$(echo "$features_nft" | jq -r ".\"$key\" // empty" 2>/dev/null)
+            
+            # Only include keys that differ
+            if [[ "$val_sit" != "$val_stg" || "$val_stg" != "$val_nft" ]]; then
+                [[ -n "$diff_sit" ]] && diff_sit+="; "
+                [[ -n "$diff_stg" ]] && diff_stg+="; "
+                [[ -n "$diff_nft" ]] && diff_nft+="; "
+                diff_sit+="$key=$val_sit"
+                diff_stg+="$key=$val_stg"
+                diff_nft+="$key=$val_nft"
+            fi
+        done
+        
+        record_result "$deploy_name" "secret" "$diff_sit" "$diff_stg" "$diff_nft"
         if [[ "$VERBOSE" == true ]]; then
             echo -e "    ${CYAN}Feature fields diff (sit vs stg):${NC}"
             diff <(echo "$features_sit") <(echo "$features_stg") | head -20 | sed 's/^/        /' || true
@@ -615,7 +649,7 @@ compare_3way_secret() {
         return 1
     fi
     
-    record_result "$deploy_name" "secret" "OK" "OK" "OK"
+    # Don't record OK results - only diffs go to CSV
     return 0
 }
 
@@ -654,10 +688,25 @@ compare_2way_hpa() {
     # Compare specs between nft and uat
     if [[ "$spec_nft" != "$spec_uat" ]]; then
         log_diff "HPA spec mismatch: $hpa_name (nft vs uat)"
-        # For CSV, show actual values (compact to single line)
-        local nft_compact=$(echo "$spec_nft" | tr '\n' ' ' | sed 's/  */ /g')
-        local uat_compact=$(echo "$spec_uat" | tr '\n' ' ' | sed 's/  */ /g')
-        record_result "$deploy_name" "hpa" "N/A" "N/A" "$nft_compact" "$uat_compact"
+        
+        # Extract only the keys that differ
+        local all_keys=$(echo "$spec_nft $spec_uat" | jq -s 'map(keys) | add | unique | .[]' 2>/dev/null | tr -d '"')
+        local diff_nft="" diff_uat=""
+        
+        for key in $all_keys; do
+            local val_nft=$(echo "$spec_nft" | jq -r ".\"$key\" // empty" 2>/dev/null)
+            local val_uat=$(echo "$spec_uat" | jq -r ".\"$key\" // empty" 2>/dev/null)
+            
+            # Only include keys that differ
+            if [[ "$val_nft" != "$val_uat" ]]; then
+                [[ -n "$diff_nft" ]] && diff_nft+="; "
+                [[ -n "$diff_uat" ]] && diff_uat+="; "
+                diff_nft+="$key=$val_nft"
+                diff_uat+="$key=$val_uat"
+            fi
+        done
+        
+        record_result "$deploy_name" "hpa" "N/A" "N/A" "$diff_nft" "$diff_uat"
         if [[ "$VERBOSE" == true ]]; then
             echo -e "    ${CYAN}nft vs uat:${NC}"
             diff <(echo "$spec_nft") <(echo "$spec_uat") | head -20 | sed 's/^/        /' || true
@@ -665,7 +714,7 @@ compare_2way_hpa() {
         return 1
     fi
     
-    record_result "$deploy_name" "hpa" "N/A" "N/A" "OK" "OK"
+    # Don't record OK results - only diffs go to CSV
     return 0
 }
 
