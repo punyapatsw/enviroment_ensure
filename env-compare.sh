@@ -27,21 +27,35 @@ BOLD='\033[1m'
 NC='\033[0m' # No Color
 
 # =============================================================================
+# DEFAULT PARAMETERS - Edit these to set your defaults
+# =============================================================================
+DEFAULT_NAMESPACE=""              # e.g., "myapp"
+DEFAULT_SIT="sit"                 # SIT cluster context
+DEFAULT_STG="stg"                 # STG cluster context
+DEFAULT_NFT="nft"                 # NFT cluster context
+DEFAULT_UAT="uat"                 # UAT cluster context
+DEFAULT_EXCLUDE=""                # Comma-separated deployments to exclude
+DEFAULT_OUTPUT="table"            # Output format: table, json, csv
+DEFAULT_VERBOSE=false             # Verbose mode
+DEFAULT_CSV_DELIMITER=","         # CSV delimiter
+DEFAULT_CSV_QUOTE=""              # CSV quote character
+
+# =============================================================================
 # GLOBALS
 # =============================================================================
 VERSION="1.0.0"
 
-# Cluster contexts - defaults to cluster names
-CLUSTER_SIT="sit"
-CLUSTER_STG="stg"
-CLUSTER_NFT="nft"
-CLUSTER_UAT="uat"
+# Cluster contexts - initialized from defaults
+CLUSTER_SIT="${DEFAULT_SIT}"
+CLUSTER_STG="${DEFAULT_STG}"
+CLUSTER_NFT="${DEFAULT_NFT}"
+CLUSTER_UAT="${DEFAULT_UAT}"
 
-NAMESPACE=""
+NAMESPACE="${DEFAULT_NAMESPACE}"
 DEPLOYMENT=""
-VERBOSE=false
-OUTPUT_FORMAT="table"
-EXCLUDE_DEPLOYMENTS=""
+VERBOSE="${DEFAULT_VERBOSE}"
+OUTPUT_FORMAT="${DEFAULT_OUTPUT}"
+EXCLUDE_DEPLOYMENTS="${DEFAULT_EXCLUDE}"
 
 # Resource naming suffixes (matching kube-sync.sh conventions)
 SUFFIX_DEPLOYMENT="-prod"
@@ -66,8 +80,8 @@ declare -a ERRORS=()
 declare -a TABLE_RESULTS=()
 
 # CSV output options
-CSV_DELIMITER=","
-CSV_QUOTE=""
+CSV_DELIMITER="${DEFAULT_CSV_DELIMITER}"
+CSV_QUOTE="${DEFAULT_CSV_QUOTE}"
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -145,7 +159,10 @@ record_result() {
     local stg_value=$4
     local nft_value=$5
     local uat_value=${6:-"N/A"}
-    TABLE_RESULTS+=("${name}|${resource}|${sit_value}|${stg_value}|${nft_value}|${uat_value}")
+    local diff_content=${7:-""}
+    # Encode diff content: escape pipes and newlines for storage
+    local encoded_diff=$(echo "$diff_content" | tr '\n' '␤' | sed 's/|/¦/g')
+    TABLE_RESULTS+=("${name}|${resource}|${sit_value}|${stg_value}|${nft_value}|${uat_value}|${encoded_diff}")
 }
 
 show_usage() {
@@ -519,7 +536,17 @@ compare_3way_configmap() {
     # Compare data across all 3 clusters
     if [[ "$data_sit" != "$data_stg" || "$data_stg" != "$data_nft" ]]; then
         log_diff "ConfigMap data mismatch: $cm_name"
-        record_result "$deploy_name" "configmap" "DIFF" "DIFF" "DIFF"
+        # Capture diff for CSV output
+        local diff_output=""
+        if [[ "$data_sit" != "$data_stg" ]]; then
+            diff_output+="[sit vs stg] "
+            diff_output+=$(diff <(echo "$data_sit") <(echo "$data_stg") 2>/dev/null | head -10 | tr '\n' ' ')
+        fi
+        if [[ "$data_stg" != "$data_nft" ]]; then
+            diff_output+="[stg vs nft] "
+            diff_output+=$(diff <(echo "$data_stg") <(echo "$data_nft") 2>/dev/null | head -10 | tr '\n' ' ')
+        fi
+        record_result "$deploy_name" "configmap" "DIFF" "DIFF" "DIFF" "N/A" "$diff_output"
         if [[ "$VERBOSE" == true ]]; then
             echo -e "    ${CYAN}sit vs stg:${NC}"
             diff <(echo "$data_sit") <(echo "$data_stg") | head -20 | sed 's/^/        /' || true
@@ -572,7 +599,17 @@ compare_3way_secret() {
     # Compare features across all 3 clusters
     if [[ "$features_sit" != "$features_stg" || "$features_stg" != "$features_nft" ]]; then
         log_diff "Secret feature flags mismatch: $secret_name"
-        record_result "$deploy_name" "secret" "DIFF" "DIFF" "DIFF"
+        # Capture diff for CSV output
+        local diff_output=""
+        if [[ "$features_sit" != "$features_stg" ]]; then
+            diff_output+="[sit vs stg] "
+            diff_output+=$(diff <(echo "$features_sit") <(echo "$features_stg") 2>/dev/null | head -10 | tr '\n' ' ')
+        fi
+        if [[ "$features_stg" != "$features_nft" ]]; then
+            diff_output+="[stg vs nft] "
+            diff_output+=$(diff <(echo "$features_stg") <(echo "$features_nft") 2>/dev/null | head -10 | tr '\n' ' ')
+        fi
+        record_result "$deploy_name" "secret" "DIFF" "DIFF" "DIFF" "N/A" "$diff_output"
         if [[ "$VERBOSE" == true ]]; then
             echo -e "    ${CYAN}Feature fields diff (sit vs stg):${NC}"
             diff <(echo "$features_sit") <(echo "$features_stg") | head -20 | sed 's/^/        /' || true
@@ -621,7 +658,10 @@ compare_2way_hpa() {
     # Compare specs between nft and uat
     if [[ "$spec_nft" != "$spec_uat" ]]; then
         log_diff "HPA spec mismatch: $hpa_name (nft vs uat)"
-        record_result "$deploy_name" "hpa" "N/A" "N/A" "DIFF" "DIFF"
+        # Capture diff for CSV output
+        local diff_output="[nft vs uat] "
+        diff_output+=$(diff <(echo "$spec_nft") <(echo "$spec_uat") 2>/dev/null | head -10 | tr '\n' ' ')
+        record_result "$deploy_name" "hpa" "N/A" "N/A" "DIFF" "DIFF" "$diff_output"
         if [[ "$VERBOSE" == true ]]; then
             echo -e "    ${CYAN}nft vs uat:${NC}"
             diff <(echo "$spec_nft") <(echo "$spec_uat") | head -20 | sed 's/^/        /' || true
@@ -665,8 +705,8 @@ output_csv() {
     local d="${CSV_DELIMITER:-,}"
     local q="${CSV_QUOTE:-}"
     
-    # Print header
-    echo "${q}name${q}${d}${q}resource${q}${d}${q}sit${q}${d}${q}stg${q}${d}${q}nft${q}${d}${q}uat${q}"
+    # Print header with diff column
+    echo "${q}name${q}${d}${q}resource${q}${d}${q}sit${q}${d}${q}stg${q}${d}${q}nft${q}${d}${q}uat${q}${d}${q}diff${q}"
     
     local sorted_results=$(printf '%s\n' "${TABLE_RESULTS[@]}" | sort -t'|' -k1,1)
     
@@ -674,8 +714,14 @@ output_csv() {
         if [[ -z "$row" ]]; then
             continue
         fi
-        IFS='|' read -r name resource sit stg nft uat <<< "$row"
-        echo "${q}${name}${q}${d}${q}${resource}${q}${d}${q}${sit}${q}${d}${q}${stg}${q}${d}${q}${nft}${q}${d}${q}${uat}${q}"
+        IFS='|' read -r name resource sit stg nft uat diff_encoded <<< "$row"
+        # Decode diff: restore newlines as semicolons for single-line CSV, restore pipes
+        local diff_decoded=$(echo "$diff_encoded" | sed 's/¦/|/g' | tr '␤' ';')
+        # Escape quotes in diff content if using quotes
+        if [[ -n "$q" ]]; then
+            diff_decoded="${diff_decoded//\"/$q$q}"
+        fi
+        echo "${q}${name}${q}${d}${q}${resource}${q}${d}${q}${sit}${q}${d}${q}${stg}${q}${d}${q}${nft}${q}${d}${q}${uat}${q}${d}${q}${diff_decoded}${q}"
     done <<< "$sorted_results"
 }
 
