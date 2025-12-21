@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-web-cm
+  namespace: test-app
+data:
+  NGINX_HOST: "stg.example.com"
+  NGINX_PORT: "80"
+  WORKER_PROCESSES: "auto"
+  WORKER_CONNECTIONS: "1024"
+  GZIP_ENABLED: "true"
+  LOG_LEVEL: "debug"
+  RATE_LIMIT: "100"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-cache-cm
+  namespace: test-app
+data:
+  REDIS_MAXMEMORY: "256mb"
+  REDIS_MAXMEMORY_POLICY: "allkeys-lru"
+  REDIS_TIMEOUT: "300"
+  REDIS_DATABASES: "16"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-gateway-cm
+  namespace: test-app
+data:
+  API_TIMEOUT: "30s"
+  MAX_CONNECTIONS: "1000"
+  CORS_ENABLED: "true"
+  CORS_ORIGINS: "https://stg.example.com"

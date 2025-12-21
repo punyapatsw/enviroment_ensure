@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-web-cm
+  namespace: test-app
+data:
+  NGINX_HOST: "nft.example.com"
+  NGINX_PORT: "80"
+  WORKER_PROCESSES: "auto"
+  # DIFF: 2048 instead of 1024
+  WORKER_CONNECTIONS: "2048"
+  GZIP_ENABLED: "true"
+  # DIFF: info instead of debug
+  LOG_LEVEL: "info"
+  # DIFF: 500 instead of 100
+  RATE_LIMIT: "500"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-cache-cm
+  namespace: test-app
+data:
+  # DIFF: 512mb instead of 256mb
+  REDIS_MAXMEMORY: "512mb"
+  REDIS_MAXMEMORY_POLICY: "allkeys-lru"
+  REDIS_TIMEOUT: "300"
+  REDIS_DATABASES: "16"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-gateway-cm
+  namespace: test-app
+data:
+  # DIFF: 60s instead of 30s
+  API_TIMEOUT: "60s"
+  # DIFF: 5000 instead of 1000
+  MAX_CONNECTIONS: "5000"
+  CORS_ENABLED: "true"
+  CORS_ORIGINS: "https://nft.example.com"

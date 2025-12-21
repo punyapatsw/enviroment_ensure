@@ -57,6 +57,9 @@ VERBOSE="${DEFAULT_VERBOSE}"
 OUTPUT_FORMAT="${DEFAULT_OUTPUT}"
 EXCLUDE_DEPLOYMENTS="${DEFAULT_EXCLUDE}"
 
+# Resource types to compare: 'all' or comma-separated list of: deployment,configmap,secret,hpa
+COMPARE_RESOURCES="all"
+
 # Resource naming suffixes (matching kube-sync.sh conventions)
 SUFFIX_DEPLOYMENT="-prod"
 SUFFIX_CONFIGMAP="-cm"
@@ -142,6 +145,18 @@ is_excluded() {
     return 1
 }
 
+# Check if a resource type should be compared
+should_compare() {
+    local resource_type=$1
+    if [[ "$COMPARE_RESOURCES" == "all" ]]; then
+        return 0
+    fi
+    if [[ ",$COMPARE_RESOURCES," == *",$resource_type,"* ]]; then
+        return 0
+    fi
+    return 1
+}
+
 # Extract image tag from full image string
 extract_image_tag() {
     local image=$1
@@ -196,6 +211,8 @@ ${BOLD}Options:${NC}
     --verbose, -v                Show detailed diff output
     --output, -o <format>        Output format: table, json, csv (default: table)
     --exclude, -e <deployments>  Comma-separated list of deployments to exclude
+    --resources, -r <list>       Comma-separated list of resources to compare (default: all)
+                                 Valid: deployment, configmap, secret, hpa
     --csv-delimiter <char>       CSV delimiter: ',' (default) or '|'
     --csv-quote <char>           CSV quote character: none (default), \"'\" or '\"'
     --csv-file <path>            Write CSV output to file
@@ -205,6 +222,9 @@ ${BOLD}Options:${NC}
 ${BOLD}Examples:${NC}
     # Compare all deployments in namespace
     $(basename "$0") --namespace myapp
+
+    # Compare only secrets and configmaps
+    $(basename "$0") -n myapp -r secret,configmap
 
     # Verbose comparison for specific deployment
     $(basename "$0") -n myapp -d api-server --verbose
@@ -268,6 +288,10 @@ parse_args() {
                 EXCLUDE_DEPLOYMENTS="$2"
                 shift 2
                 ;;
+            --resources|-r)
+                COMPARE_RESOURCES="$2"
+                shift 2
+                ;;
             --csv-delimiter)
                 CSV_DELIMITER="$2"
                 shift 2
@@ -318,6 +342,23 @@ validate_args() {
     if [[ -n "$CSV_QUOTE" && "$CSV_QUOTE" != "'" && "$CSV_QUOTE" != '"' ]]; then
         log_error "Invalid CSV quote: $CSV_QUOTE (must be single-quote, double-quote, or empty)"
         valid=false
+    fi
+
+    if [[ "$COMPARE_RESOURCES" != "all" ]]; then
+        IFS=',' read -ra RESOURCES <<< "$COMPARE_RESOURCES"
+        for res in "${RESOURCES[@]}"; do
+            local found=false
+            for valid_res in "${VALID_RESOURCES[@]}"; do
+                if [[ "$res" == "$valid_res" ]]; then
+                    found=true
+                    break
+                fi
+            done
+            if [[ "$found" == false ]]; then
+                log_error "Invalid resource type: $res (valid: ${VALID_RESOURCES[*]})"
+                valid=false
+            fi
+        done
     fi
 
     if [[ "$valid" == false ]]; then
@@ -705,27 +746,50 @@ compare_2way_hpa() {
     if [[ "$spec_nft" != "$spec_uat" ]]; then
         log_diff "HPA spec mismatch: $hpa_name (nft vs uat)"
         
-        # Extract unique keys from both environments
-        local keys_nft=$(echo "$spec_nft" | jq -r 'keys[]' 2>/dev/null)
-        local keys_uat=$(echo "$spec_uat" | jq -r 'keys[]' 2>/dev/null)
-        local all_keys=$(echo -e "${keys_nft}\n${keys_uat}" | sort -u)
-        
+        # Extract key scalar values for simplified output
         local diff_nft="" diff_uat=""
         
-        while IFS= read -r key; do
-            [[ -z "$key" ]] && continue
-            # Get values and compact to single line
-            local val_nft=$(echo "$spec_nft" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
-            local val_uat=$(echo "$spec_uat" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
-            
-            # Only include keys that differ
-            if [[ "$val_nft" != "$val_uat" ]]; then
-                [[ -n "$diff_nft" ]] && diff_nft+="; "
-                [[ -n "$diff_uat" ]] && diff_uat+="; "
-                diff_nft+="$key=$val_nft"
-                diff_uat+="$key=$val_uat"
-            fi
-        done <<< "$all_keys"
+        # Check maxReplicas
+        local max_nft=$(echo "$spec_nft" | jq -r '.maxReplicas // empty' 2>/dev/null)
+        local max_uat=$(echo "$spec_uat" | jq -r '.maxReplicas // empty' 2>/dev/null)
+        if [[ "$max_nft" != "$max_uat" ]]; then
+            diff_nft+="maxReplicas=$max_nft"
+            diff_uat+="maxReplicas=$max_uat"
+        fi
+        
+        # Check minReplicas
+        local min_nft=$(echo "$spec_nft" | jq -r '.minReplicas // empty' 2>/dev/null)
+        local min_uat=$(echo "$spec_uat" | jq -r '.minReplicas // empty' 2>/dev/null)
+        if [[ "$min_nft" != "$min_uat" ]]; then
+            [[ -n "$diff_nft" ]] && diff_nft+="; "
+            [[ -n "$diff_uat" ]] && diff_uat+="; "
+            diff_nft+="minReplicas=$min_nft"
+            diff_uat+="minReplicas=$min_uat"
+        fi
+        
+        # Check CPU utilization from metrics array
+        local cpu_nft=$(echo "$spec_nft" | jq -r '.metrics[]? | select(.resource.name=="cpu") | .resource.target.averageUtilization // empty' 2>/dev/null)
+        local cpu_uat=$(echo "$spec_uat" | jq -r '.metrics[]? | select(.resource.name=="cpu") | .resource.target.averageUtilization // empty' 2>/dev/null)
+        if [[ "$cpu_nft" != "$cpu_uat" ]]; then
+            [[ -n "$diff_nft" ]] && diff_nft+="; "
+            [[ -n "$diff_uat" ]] && diff_uat+="; "
+            diff_nft+="cpu=$cpu_nft%"
+            diff_uat+="cpu=$cpu_uat%"
+        fi
+        
+        # Check memory utilization from metrics array
+        local mem_nft=$(echo "$spec_nft" | jq -r '.metrics[]? | select(.resource.name=="memory") | .resource.target.averageUtilization // empty' 2>/dev/null)
+        local mem_uat=$(echo "$spec_uat" | jq -r '.metrics[]? | select(.resource.name=="memory") | .resource.target.averageUtilization // empty' 2>/dev/null)
+        if [[ "$mem_nft" != "$mem_uat" ]]; then
+            [[ -n "$diff_nft" ]] && diff_nft+="; "
+            [[ -n "$diff_uat" ]] && diff_uat+="; "
+            diff_nft+="memory=$mem_nft%"
+            diff_uat+="memory=$mem_uat%"
+        fi
+        
+        # If no specific diffs found, fall back to generic "DIFF"
+        [[ -z "$diff_nft" ]] && diff_nft="DIFF"
+        [[ -z "$diff_uat" ]] && diff_uat="DIFF"
         
         record_result "$deploy_name" "hpa" "N/A" "N/A" "$diff_nft" "$diff_uat"
         if [[ "$VERBOSE" == true ]]; then
@@ -861,38 +925,46 @@ process_deployment() {
     log_verbose "Base name: $base_name"
     
     # Compare deployment images (sit=stg=nft)
-    echo -e "  ${CYAN}deployment (sit=stg=nft):${NC}"
-    if ! compare_3way_images "$deploy_name"; then
-        has_diff=true
-    else
-        log_success "Deployment images match across sit, stg, nft"
+    if should_compare "deployment"; then
+        echo -e "  ${CYAN}deployment (sit=stg=nft):${NC}"
+        if ! compare_3way_images "$deploy_name"; then
+            has_diff=true
+        else
+            log_success "Deployment images match across sit, stg, nft"
+        fi
     fi
     
     # Compare ConfigMap (sit=stg=nft)
-    local cm_name="${base_name}${SUFFIX_CONFIGMAP}"
-    echo -e "  ${CYAN}configmap (sit=stg=nft): $cm_name${NC}"
-    if ! compare_3way_configmap "$cm_name" "$base_name"; then
-        has_diff=true
-    else
-        log_success "ConfigMap matches across sit, stg, nft (or not present)"
+    if should_compare "configmap"; then
+        local cm_name="${base_name}${SUFFIX_CONFIGMAP}"
+        echo -e "  ${CYAN}configmap (sit=stg=nft): $cm_name${NC}"
+        if ! compare_3way_configmap "$cm_name" "$base_name"; then
+            has_diff=true
+        else
+            log_success "ConfigMap matches across sit, stg, nft (or not present)"
+        fi
     fi
     
     # Compare Secret (sit=stg=nft)
-    local secret_name="${base_name}${SUFFIX_SECRET}"
-    echo -e "  ${CYAN}secret (sit=stg=nft): $secret_name${NC}"
-    if ! compare_3way_secret "$secret_name" "$base_name"; then
-        has_diff=true
-    else
-        log_success "Secret features match across sit, stg, nft (or not present)"
+    if should_compare "secret"; then
+        local secret_name="${base_name}${SUFFIX_SECRET}"
+        echo -e "  ${CYAN}secret (sit=stg=nft): $secret_name${NC}"
+        if ! compare_3way_secret "$secret_name" "$base_name"; then
+            has_diff=true
+        else
+            log_success "Secret features match across sit, stg, nft (or not present)"
+        fi
     fi
     
     # Compare HPA (nft=uat)
-    local hpa_name="${base_name}${SUFFIX_HPA}"
-    echo -e "  ${CYAN}hpa (nft=uat): $hpa_name${NC}"
-    if ! compare_2way_hpa "$hpa_name" "$base_name"; then
-        has_diff=true
-    else
-        log_success "HPA matches between nft and uat (or not present)"
+    if should_compare "hpa"; then
+        local hpa_name="${base_name}${SUFFIX_HPA}"
+        echo -e "  ${CYAN}hpa (nft=uat): $hpa_name${NC}"
+        if ! compare_2way_hpa "$hpa_name" "$base_name"; then
+            has_diff=true
+        else
+            log_success "HPA matches between nft and uat (or not present)"
+        fi
     fi
     
     return $(if [[ "$has_diff" == true ]]; then echo 1; else echo 0; fi)

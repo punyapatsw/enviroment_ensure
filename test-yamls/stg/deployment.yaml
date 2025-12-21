@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-web-prod
+  namespace: test-app
+  labels:
+    app: nginx-web
+    version: "1.25.3"
+    environment: stg
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: nginx-web
+  template:
+    metadata:
+      labels:
+        app: nginx-web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.25.3
+          ports:
+            - containerPort: 80
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-cache-prod
+  namespace: test-app
+  labels:
+    app: redis-cache
+    version: "7.2.3"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis-cache
+  template:
+    metadata:
+      labels:
+        app: redis-cache
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.2.3-alpine
+          ports:
+            - containerPort: 6379
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway-prod
+  namespace: test-app
+  labels:
+    app: api-gateway
+    version: "2.1.0"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api-gateway
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+    spec:
+      containers:
+        - name: gateway
+          image: myregistry/api-gateway:v2.1.0
+          ports:
+            - containerPort: 8080
+        - name: sidecar
+          image: envoyproxy/envoy:v1.28.0
+          ports:
+            - containerPort: 9901
