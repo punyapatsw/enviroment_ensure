@@ -486,9 +486,9 @@ compare_3way_images() {
         local tag_stg=$(extract_image_tag "$image_stg")
         local tag_nft=$(extract_image_tag "$image_nft")
         
+        # Record to CSV - show actual tags when diff, "OK" when matching
         if [[ "$tag_sit" != "$tag_stg" || "$tag_stg" != "$tag_nft" ]]; then
             has_diff=true
-            # Only record to CSV when there's a diff
             record_result "$deploy_name" "deployment:$container_name" "$tag_sit" "$tag_stg" "$tag_nft"
             log_diff "Image mismatch in $deploy_name/$container_name: sit=$tag_sit | stg=$tag_stg | nft=$tag_nft"
             if [[ "$VERBOSE" == true ]]; then
@@ -496,6 +496,8 @@ compare_3way_images() {
                 echo -e "    ${MAGENTA}stg:${NC} $image_stg"
                 echo -e "    ${MAGENTA}nft:${NC} $image_nft"
             fi
+        else
+            record_result "$deploy_name" "deployment:$container_name" "OK" "OK" "OK"
         fi
     done <<< "$images_sit"
     
@@ -581,7 +583,8 @@ compare_3way_configmap() {
         return 1
     fi
     
-    # Don't record OK results - only diffs go to CSV
+    # Record OK result for non-diff items
+    record_result "$deploy_name" "configmap" "OK" "OK" "OK"
     return 0
 }
 
@@ -661,7 +664,8 @@ compare_3way_secret() {
         return 1
     fi
     
-    # Don't record OK results - only diffs go to CSV
+    # Record OK result for non-diff items
+    record_result "$deploy_name" "secret" "OK" "OK" "OK"
     return 0
 }
 
@@ -731,7 +735,8 @@ compare_2way_hpa() {
         return 1
     fi
     
-    # Don't record OK results - only diffs go to CSV
+    # Record OK result for non-diff items
+    record_result "$deploy_name" "hpa" "N/A" "N/A" "OK" "OK"
     return 0
 }
 
