@@ -60,6 +60,9 @@ EXCLUDE_DEPLOYMENTS="${DEFAULT_EXCLUDE}"
 # Resource types to compare: 'all' or comma-separated list of: deployment,configmap,secret,hpa
 COMPARE_RESOURCES="all"
 
+# Paths to exclude from YAML comparison (comma-separated, e.g., "mongo.*,metadata.creationTimestamp")
+EXCLUDE_PATHS=""
+
 # Resource naming suffixes (matching kube-sync.sh conventions)
 SUFFIX_DEPLOYMENT="-prod"
 SUFFIX_CONFIGMAP="-cm"
@@ -167,6 +170,49 @@ extract_image_tag() {
     fi
 }
 
+# Apply exclusions to YAML content using yq
+apply_exclusions() {
+    local content=$1
+    if [[ -z "$content" || "$content" == "{}" || -z "$EXCLUDE_PATHS" ]]; then
+        echo "$content"
+        return
+    fi
+    
+    local yq_filter=""
+    IFS=',' read -ra EXCL_ARRAY <<< "$EXCLUDE_PATHS"
+    for excl in "${EXCL_ARRAY[@]}"; do
+        # Trim whitespace
+        excl=$(echo "$excl" | xargs)
+        [[ -z "$excl" ]] && continue
+        
+        # Build yq filter
+        if [[ "$excl" == *"*" ]]; then
+            # Wildcard: mongo.* -> del(.mongo)
+            # Remove .* explicitly
+            local prefix="${excl%\.*}"
+            if [[ -z "$yq_filter" ]]; then
+                yq_filter="del(.$prefix)"
+            else
+                yq_filter="$yq_filter | del(.$prefix)"
+            fi
+        else
+            # Exact path: del(.path) | del(."path") to handle both styles safely
+            # Note: For v4, wrapping in quotes handles special chars in keys
+            if [[ -z "$yq_filter" ]]; then
+                yq_filter="del(.$excl) | del(.\"$excl\")"
+            else
+                yq_filter="$yq_filter | del(.$excl) | del(.\"$excl\")"
+            fi
+        fi
+    done
+    
+    if [[ -n "$yq_filter" ]]; then
+        echo "$content" | yq e "$yq_filter" - 2>/dev/null
+    else
+        echo "$content"
+    fi
+}
+
 # Record a comparison result for CSV output
 record_result() {
     local name=$1
@@ -213,6 +259,7 @@ ${BOLD}Options:${NC}
     --exclude, -e <deployments>  Comma-separated list of deployments to exclude
     --resources, -r <list>       Comma-separated list of resources to compare (default: all)
                                  Valid: deployment, configmap, secret, hpa
+    --exclude-paths, -ep <paths> Comma-separated list of paths to exclude (e.g. mongo.*,key.sub)
     --csv-delimiter <char>       CSV delimiter: ',' (default) or '|'
     --csv-quote <char>           CSV quote character: none (default), \"'\" or '\"'
     --csv-file <path>            Write CSV output to file
@@ -290,6 +337,10 @@ parse_args() {
                 ;;
             --resources|-r)
                 COMPARE_RESOURCES="$2"
+                shift 2
+                ;;
+            --exclude-paths|-ep)
+                EXCLUDE_PATHS="$2"
                 shift 2
                 ;;
             --csv-delimiter)
@@ -457,32 +508,13 @@ get_hpa_spec() {
         -o jsonpath='{.spec}' 2>/dev/null | jq -S '.' 2>/dev/null || echo "{}"
 }
 
-get_secret_config_features() {
+get_secret_data() {
     local context=$1
     local secret_name=$2
     
-    local config_b64=$(kubectl --context="$context" -n "$NAMESPACE" get secret "$secret_name" \
-        -o jsonpath='{.data.config\.secret\.yml}' 2>/dev/null)
-    
-    if [[ -z "$config_b64" ]]; then
-        echo "{}"
-        return
-    fi
-    
-    local decoded=$(echo "$config_b64" | base64 -d 2>/dev/null)
-    
-    if [[ -z "$decoded" ]]; then
-        echo "{}"
-        return
-    fi
-    
-    local result=$(echo "$decoded" | yq -r '.["enable-features"] // .feature // .features // {}' 2>/dev/null)
-    
-    if [[ -n "$result" && "$result" != "null" ]]; then
-        echo "$result" | jq -S '.' 2>/dev/null || echo "$result"
-    else
-        echo "{}"
-    fi
+    # Get the full data map
+    kubectl --context="$context" -n "$NAMESPACE" get secret "$secret_name" \
+        -o jsonpath='{.data}' 2>/dev/null | jq -S '.' 2>/dev/null || echo "{}"
 }
 
 # =============================================================================
@@ -552,9 +584,15 @@ compare_3way_configmap() {
     local cm_name=$1
     local deploy_name=${2:-$cm_name}
     
-    local data_sit=$(get_configmap_data "$CLUSTER_SIT" "$cm_name")
-    local data_stg=$(get_configmap_data "$CLUSTER_STG" "$cm_name")
-    local data_nft=$(get_configmap_data "$CLUSTER_NFT" "$cm_name")
+    # Get raw data
+    local raw_sit=$(get_configmap_data "$CLUSTER_SIT" "$cm_name")
+    local raw_stg=$(get_configmap_data "$CLUSTER_STG" "$cm_name")
+    local raw_nft=$(get_configmap_data "$CLUSTER_NFT" "$cm_name")
+    
+    # Apply exclusions
+    local data_sit=$(apply_exclusions "$raw_sit")
+    local data_stg=$(apply_exclusions "$raw_stg")
+    local data_nft=$(apply_exclusions "$raw_nft")
     
     local cm_sit_exists=$(kubectl_sit get configmap "$cm_name" 2>/dev/null)
     local cm_stg_exists=$(kubectl_stg get configmap "$cm_name" 2>/dev/null)
@@ -588,21 +626,33 @@ compare_3way_configmap() {
     if [[ "$data_sit" != "$data_stg" || "$data_stg" != "$data_nft" ]]; then
         log_diff "ConfigMap data mismatch: $cm_name"
         
-        # Extract unique keys from all three environments
-        local keys_sit=$(echo "$data_sit" | jq -r 'keys[]' 2>/dev/null)
-        local keys_stg=$(echo "$data_stg" | jq -r 'keys[]' 2>/dev/null)
-        local keys_nft=$(echo "$data_nft" | jq -r 'keys[]' 2>/dev/null)
+        # Extract unique keys from all three environments (using processed data)
+        # Note: input to jq must be JSON, apply_exclusions outputs YAML/JSON compatible
+        # Ensure apply_exclusions output is handled by jq for key extraction
+        # Since apply_exclusions output comes from yq, it is YAML.
+        # We need to convert to JSON for jq usage or use yq keys.
+        # Let's use yq to get keys to be safe.
+        
+        local keys_sit=$(echo "$data_sit" | yq e 'keys | .[]' - 2>/dev/null)
+        local keys_stg=$(echo "$data_stg" | yq e 'keys | .[]' - 2>/dev/null)
+        local keys_nft=$(echo "$data_nft" | yq e 'keys | .[]' - 2>/dev/null)
         local all_keys=$(echo -e "${keys_sit}\n${keys_stg}\n${keys_nft}" | sort -u)
         
         local diff_sit="" diff_stg="" diff_nft=""
         
         while IFS= read -r key; do
             [[ -z "$key" ]] && continue
-            # Get values and compact to single line
-            local val_sit=$(echo "$data_sit" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
-            local val_stg=$(echo "$data_stg" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
-            local val_nft=$(echo "$data_nft" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
+            # Get values - use yq for robust extraction from YAML
+            # Ensure key is quoted for yq
+            local val_sit=$(echo "$data_sit" | yq e ".\"$key\"" -o=json - | tr -d '\n')
+            local val_stg=$(echo "$data_stg" | yq e ".\"$key\"" -o=json - | tr -d '\n')
+            local val_nft=$(echo "$data_nft" | yq e ".\"$key\"" -o=json - | tr -d '\n')
             
+            # null handling
+            [[ "$val_sit" == "null" ]] && val_sit=""
+            [[ "$val_stg" == "null" ]] && val_stg=""
+            [[ "$val_nft" == "null" ]] && val_nft=""
+
             # Only include keys that differ
             if [[ "$val_sit" != "$val_stg" || "$val_stg" != "$val_nft" ]]; then
                 [[ -n "$diff_sit" ]] && diff_sit+="; "
@@ -633,9 +683,9 @@ compare_3way_secret() {
     local secret_name=$1
     local deploy_name=${2:-$secret_name}
     
-    local features_sit=$(get_secret_config_features "$CLUSTER_SIT" "$secret_name")
-    local features_stg=$(get_secret_config_features "$CLUSTER_STG" "$secret_name")
-    local features_nft=$(get_secret_config_features "$CLUSTER_NFT" "$secret_name")
+    local data_sit=$(get_secret_data "$CLUSTER_SIT" "$secret_name")
+    local data_stg=$(get_secret_data "$CLUSTER_STG" "$secret_name")
+    local data_nft=$(get_secret_data "$CLUSTER_NFT" "$secret_name")
     
     local secret_sit_exists=$(kubectl_sit get secret "$secret_name" 2>/dev/null)
     local secret_stg_exists=$(kubectl_stg get secret "$secret_name" 2>/dev/null)
@@ -661,47 +711,66 @@ compare_3way_secret() {
     # If some are missing, log it
     if [[ -n "$missing_clusters" ]]; then
         log_missing "Secret '$secret_name' missing in: ${missing_clusters%,}"
-        record_result "$deploy_name" "secret" "${features_sit:-MISSING}" "${features_stg:-MISSING}" "${features_nft:-MISSING}"
+        record_result "$deploy_name" "secret" "${data_sit:-MISSING}" "${data_stg:-MISSING}" "${data_nft:-MISSING}"
         return 1
     fi
     
-    # Compare features across all 3 clusters
-    if [[ "$features_sit" != "$features_stg" || "$features_stg" != "$features_nft" ]]; then
-        log_diff "Secret feature flags mismatch: $secret_name"
+    # Identify all keys from all environments
+    local keys_sit=$(echo "$data_sit" | jq -r 'keys[]' 2>/dev/null)
+    local keys_stg=$(echo "$data_stg" | jq -r 'keys[]' 2>/dev/null)
+    local keys_nft=$(echo "$data_nft" | jq -r 'keys[]' 2>/dev/null)
+    local all_keys=$(echo -e "${keys_sit}\n${keys_stg}\n${keys_nft}" | sort -u)
+    
+    local has_diff=false
+    local diff_sit_all="" diff_stg_all="" diff_nft_all=""
+
+    while IFS= read -r key; do
+        [[ -z "$key" ]] && continue
         
-        # Extract unique keys from all three environments
-        local keys_sit=$(echo "$features_sit" | jq -r 'if type == "object" then keys[] else empty end' 2>/dev/null)
-        local keys_stg=$(echo "$features_stg" | jq -r 'if type == "object" then keys[] else empty end' 2>/dev/null)
-        local keys_nft=$(echo "$features_nft" | jq -r 'if type == "object" then keys[] else empty end' 2>/dev/null)
-        local all_keys=$(echo -e "${keys_sit}\n${keys_stg}\n${keys_nft}" | sort -u)
+        # Get base64 values
+        local val_sit=$(echo "$data_sit" | jq -r ".\"$key\" // empty" 2>/dev/null)
+        local val_stg=$(echo "$data_stg" | jq -r ".\"$key\" // empty" 2>/dev/null)
+        local val_nft=$(echo "$data_nft" | jq -r ".\"$key\" // empty" 2>/dev/null)
         
-        local diff_sit="" diff_stg="" diff_nft=""
+        local final_sit="$val_sit"
+        local final_stg="$val_stg"
+        local final_nft="$val_nft"
         
-        while IFS= read -r key; do
-            [[ -z "$key" ]] && continue
-            # Get values and compact to single line
-            local val_sit=$(echo "$features_sit" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
-            local val_stg=$(echo "$features_stg" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
-            local val_nft=$(echo "$features_nft" | jq -c ".\"$key\" // empty" 2>/dev/null | tr -d '\n')
-            
-            # Only include keys that differ
-            if [[ "$val_sit" != "$val_stg" || "$val_stg" != "$val_nft" ]]; then
-                [[ -n "$diff_sit" ]] && diff_sit+="; "
-                [[ -n "$diff_stg" ]] && diff_stg+="; "
-                [[ -n "$diff_nft" ]] && diff_nft+="; "
-                diff_sit+="$key=$val_sit"
-                diff_stg+="$key=$val_stg"
-                diff_nft+="$key=$val_nft"
-            fi
-        done <<< "$all_keys"
-        
-        record_result "$deploy_name" "secret" "$diff_sit" "$diff_stg" "$diff_nft"
-        if [[ "$VERBOSE" == true ]]; then
-            echo -e "    ${CYAN}Feature fields diff (sit vs stg):${NC}"
-            diff <(echo "$features_sit") <(echo "$features_stg") | head -20 | sed 's/^/        /' || true
-            echo -e "    ${CYAN}Feature fields diff (stg vs nft):${NC}"
-            diff <(echo "$features_stg") <(echo "$features_nft") | head -20 | sed 's/^/        /' || true
+        # Special handling for config.secret.yml -> DECODE + APPLY EXCLUSIONS
+        if [[ "$key" == "config.secret.yml" ]]; then
+             if [[ -n "$val_sit" ]]; then final_sit=$(echo "$val_sit" | base64 -d 2>/dev/null | apply_exclusions -); fi
+             if [[ -n "$val_stg" ]]; then final_stg=$(echo "$val_stg" | base64 -d 2>/dev/null | apply_exclusions -); fi
+             if [[ -n "$val_nft" ]]; then final_nft=$(echo "$val_nft" | base64 -d 2>/dev/null | apply_exclusions -); fi
         fi
+        
+        # Determine if diff exists
+        if [[ "$final_sit" != "$final_stg" || "$final_stg" != "$final_nft" ]]; then
+             has_diff=true
+             [[ -n "$diff_sit_all" ]] && diff_sit_all+="; "
+             [[ -n "$diff_stg_all" ]] && diff_stg_all+="; "
+             [[ -n "$diff_nft_all" ]] && diff_nft_all+="; "
+             
+             # If multiline (like config file), just say "DIFF", otherwise show value
+             if [[ "$key" == "config.secret.yml" ]]; then
+                  diff_sit_all+="$key=[DIFF]"
+                  diff_stg_all+="$key=[DIFF]"
+                  diff_nft_all+="$key=[DIFF]"
+                  
+                  if [[ "$VERBOSE" == true ]]; then
+                       echo -e "    ${CYAN}Diff in $key (sit vs stg):${NC}"
+                       diff <(echo "$final_sit") <(echo "$final_stg") | head -10 | sed 's/^/        /' || true
+                  fi
+             else
+                  diff_sit_all+="$key=$final_sit"
+                  diff_stg_all+="$key=$final_stg"
+                  diff_nft_all+="$key=$final_nft"
+             fi
+        fi
+    done <<< "$all_keys"
+    
+    if [[ "$has_diff" == true ]]; then
+        log_diff "Secret data mismatch: $secret_name"
+        record_result "$deploy_name" "secret" "$diff_sit_all" "$diff_stg_all" "$diff_nft_all"
         return 1
     fi
     

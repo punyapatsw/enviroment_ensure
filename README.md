@@ -42,7 +42,7 @@ Compare resources across multiple Kubernetes environments (sit, stg, nft, uat) w
 
 - `kubectl` installed and in PATH
 - `jq` for JSON processing
-- `yq` (kislyuk/yq) for YAML processing (optional, for secret features)
+- `yq` (mikefarah/yq v4.49.2+) for YAML processing and exclusion logic
 - Configured kubectl contexts for: `sit`, `stg`, `nft`, `uat`
 
 ---
@@ -66,16 +66,17 @@ Compare resources across multiple Kubernetes environments (sit, stg, nft, uat) w
 
 ### Options
 
-| Option                    | Description                              |
-| ------------------------- | ---------------------------------------- |
-| `--deployment, -d <name>` | Compare specific deployment only         |
-| `--verbose, -v`           | Show detailed diff output                |
-| `--output, -o <format>`   | Output: `table` (default), `json`, `csv` |
-| `--exclude, -e <list>`    | Comma-separated deployments to exclude   |
-| `--csv-delimiter <char>`  | CSV delimiter: `,` (default) or `\|`     |
-| `--csv-quote <char>`      | CSV quote: none (default), `'` or `"`    |
-| `--help, -h`              | Show help message                        |
-| `--version`               | Show version                             |
+| Option                        | Description                                                     |
+| ----------------------------- | --------------------------------------------------------------- |
+| `--deployment, -d <name>`     | Compare specific deployment only                                |
+| `--verbose, -v`               | Show detailed diff output                                       |
+| `--output, -o <format>`       | Output: `table` (default), `json`, `csv`                        |
+| `--exclude, -e <list>`        | Comma-separated deployments to exclude                          |
+| `--exclude-paths, -ep <list>` | Comma-separated YAML paths to exclude (e.g. `mongo.*, key.sub`) |
+| `--csv-delimiter <char>`      | CSV delimiter: `,` (default) or `\|`                            |
+| `--csv-quote <char>`          | CSV quote: none (default), `'` or `"`                           |
+| `--help, -h`                  | Show help message                                               |
+| `--version`                   | Show version                                                    |
 
 ---
 
@@ -197,10 +198,17 @@ fi
 
 ## Secret Comparison
 
-Secrets are compared by extracting feature-related fields from `config.secret.yml`:
+ConfigMaps and Secrets (specifically `config.secret.yml` keys) are compared by checking the full content.
 
-- `enable-features`
-- `feature`
-- `features`
+- **ConfigMaps**: The entire `.data` section is deeply compared.
+- **Secrets**:
+  - `config.secret.yml`: Decoded, optionally filtered with exclusions, and deeply compared.
+  - Other keys: Compared as string values.
 
-This allows comparing feature flags without exposing sensitive data.
+### Path Exclusion
+
+You can exclude specific fields from comparison using `--exclude-paths`. This supports:
+
+- **Wildcards**: `mongo.*` (excludes `mongo` key and all children)
+- **Nested Keys**: `app.settings.debug` (excludes specific nested key)
+- **Top-level Keys**: `metadata`
