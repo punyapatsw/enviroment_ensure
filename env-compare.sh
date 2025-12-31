@@ -1070,6 +1070,16 @@ compare_2way_hpa() {
             diff_uat+="memory=$mem_uat%"
         fi
         
+        # Check scaleTargetRef.apiVersion (often differs between clusters)
+        local api_nft=$(echo "$spec_nft" | jq -r '.scaleTargetRef.apiVersion // empty' 2>/dev/null)
+        local api_uat=$(echo "$spec_uat" | jq -r '.scaleTargetRef.apiVersion // empty' 2>/dev/null)
+        if [[ "$api_nft" != "$api_uat" ]]; then
+            [[ -n "$diff_nft" ]] && diff_nft+="; "
+            [[ -n "$diff_uat" ]] && diff_uat+="; "
+            diff_nft+="apiVersion=$api_nft"
+            diff_uat+="apiVersion=$api_uat"
+        fi
+        
         # If no specific diffs found, fall back to generic "DIFF"
         [[ -z "$diff_nft" ]] && diff_nft="DIFF"
         [[ -z "$diff_uat" ]] && diff_uat="DIFF"
