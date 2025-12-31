@@ -463,12 +463,55 @@ validate_args() {
 check_prerequisites() {
     log_info "Checking prerequisites..."
 
+    # Check required tools
+    local missing_tools=()
+    
     # Check kubectl
     if ! command -v kubectl &> /dev/null; then
-        log_error "kubectl is not installed or not in PATH"
+        missing_tools+=("kubectl")
+    else
+        log_verbose "kubectl found: $(which kubectl)"
+    fi
+    
+    # Check jq
+    if ! command -v jq &> /dev/null; then
+        missing_tools+=("jq")
+    else
+        log_verbose "jq found: $(which jq) (version: $(jq --version 2>/dev/null))"
+    fi
+    
+    # Check yq (mikefarah/yq v4+)
+    if ! command -v yq &> /dev/null; then
+        missing_tools+=("yq")
+    else
+        local yq_version=$(yq --version 2>/dev/null)
+        log_verbose "yq found: $(which yq) (version: $yq_version)"
+        # Verify it's mikefarah/yq v4+ (not python-yq)
+        if ! echo "$yq_version" | grep -qE 'version v?4'; then
+            log_warning "yq version may not be compatible. Requires mikefarah/yq v4.x"
+        fi
+    fi
+    
+    # Exit if any tools are missing
+    if [[ ${#missing_tools[@]} -gt 0 ]]; then
+        log_error "Missing required tools: ${missing_tools[*]}"
+        echo ""
+        echo "Please install the missing tools:"
+        for tool in "${missing_tools[@]}"; do
+            case $tool in
+                kubectl)
+                    echo "  kubectl: https://kubernetes.io/docs/tasks/tools/"
+                    ;;
+                jq)
+                    echo "  jq: brew install jq (macOS) or apt install jq (Linux)"
+                    ;;
+                yq)
+                    echo "  yq: brew install yq (macOS) or https://github.com/mikefarah/yq"
+                    ;;
+            esac
+        done
         exit 2
     fi
-    log_verbose "kubectl found: $(which kubectl)"
 
     # Check all 4 cluster contexts
     local clusters=("$CLUSTER_SIT" "$CLUSTER_STG" "$CLUSTER_NFT" "$CLUSTER_UAT")

@@ -42,7 +42,7 @@ Compare resources across multiple Kubernetes environments (sit, stg, nft, uat) w
 
 - `kubectl` installed and in PATH
 - `jq` for JSON processing
-- `yq` (mikefarah/yq v4.49.2+) for YAML processing and exclusion logic
+- `yq` (mikefarah/yq v4.x+) for YAML processing and exclusion logic
 - Configured kubectl contexts for: `sit`, `stg`, `nft`, `uat`
 
 ---
@@ -51,9 +51,9 @@ Compare resources across multiple Kubernetes environments (sit, stg, nft, uat) w
 
 ### Required
 
-| Option                 | Description                     |
-| ---------------------- | ------------------------------- |
-| `--namespace, -n <ns>` | Kubernetes namespace to compare |
+| Option                 | Description                                               |
+| ---------------------- | --------------------------------------------------------- |
+| `--namespace, -n <ns>` | Kubernetes namespace to compare (optional if default set) |
 
 ### Cluster Contexts
 
@@ -73,8 +73,9 @@ Compare resources across multiple Kubernetes environments (sit, stg, nft, uat) w
 | `--output, -o <format>`       | Output: `table` (default), `json`, `csv`                        |
 | `--exclude, -e <list>`        | Comma-separated deployments to exclude                          |
 | `--exclude-paths, -ep <list>` | Comma-separated YAML paths to exclude (e.g. `mongo.*, key.sub`) |
-| `--csv-delimiter <char>`      | CSV delimiter: `,` (default) or `\|`                            |
-| `--csv-quote <char>`          | CSV quote: none (default), `'` or `"`                           |
+| `--csv-delimiter <char>`      | CSV column delimiter: `,` (default) or `\|`                     |
+| `--csv-quote <char>`          | CSV quote character: none (default), `'` or `"`                 |
+| `--inner-separator <str>`     | Separator for multiple keys within a cell (default: space)      |
 | `--help, -h`                  | Show help message                                               |
 | `--version`                   | Show version                                                    |
 
@@ -145,12 +146,21 @@ The script uses naming suffixes to find related resources:
 
 ### CSV Output
 
+CSV output is designed for Excel import with the following features:
+
+- **Excel formula safety**: Values starting with `=`, `+`, `-`, `~`, `@` are prefixed with a space to prevent formula injection
+- **Nested key display**: ConfigMap and Secret comparisons show nested YAML paths with prefix notation:
+  - `~key` = value differs across environments
+  - `+key` = key only exists in some environments
+  - `-key` = key is missing in some environments
+
 ```csv
 name,resource,sit,stg,nft,uat
-api-server,configmap,DIFF,DIFF,DIFF,N/A
+api-server,configmap:config.yml,~app.debug +stg.only,~app.debug,~app.debug -stg.only,N/A
 api-server,deployment:main,v1.2.3,v1.2.3,v1.2.3,N/A
 api-server,hpa,N/A,N/A,OK,OK
-api-server,secret,OK,OK,OK,N/A
+api-server,hpa:apiVersion,N/A,N/A,autoscaling/v2,autoscaling/v2beta2
+api-server,secret:config.secret.yml,~db.password,~db.password,~db.password,N/A
 ```
 
 ---
@@ -196,14 +206,21 @@ fi
 
 ---
 
-## Secret Comparison
+## Secret and ConfigMap Comparison
 
-ConfigMaps and Secrets (specifically `config.secret.yml` keys) are compared by checking the full content.
+Both ConfigMaps and Secrets support deep comparison with nested key visibility:
 
-- **ConfigMaps**: The entire `.data` section is deeply compared.
-- **Secrets**:
-  - `config.secret.yml`: Decoded, optionally filtered with exclusions, and deeply compared.
-  - Other keys: Compared as string values.
+### ConfigMap Comparison
+
+- The entire `.data` section is deeply compared
+- Embedded YAML files (`.yml`, `.yaml`) are parsed and nested keys are extracted
+- Output shows which specific keys differ, are added, or are missing
+
+### Secret Comparison
+
+- `config.secret.yml`: Decoded from base64, parsed as YAML, and nested keys compared
+- Other keys: Compared as decoded string values
+- Sensitive values are not shown, only key paths
 
 ### Path Exclusion
 
@@ -212,3 +229,11 @@ You can exclude specific fields from comparison using `--exclude-paths`. This su
 - **Wildcards**: `mongo.*` (excludes `mongo` key and all children)
 - **Nested Keys**: `app.settings.debug` (excludes specific nested key)
 - **Top-level Keys**: `metadata`
+
+### Output Key Prefixes
+
+| Prefix | Meaning                              |
+| ------ | ------------------------------------ |
+| `~`    | Value differs across environments   |
+| `+`    | Key exists only in this environment |
+| `-`    | Key is missing in this environment  |

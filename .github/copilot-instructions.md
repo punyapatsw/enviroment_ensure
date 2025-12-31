@@ -47,11 +47,28 @@ Use `test-yamls/` directory for local testing. Each subdirectory (`sit/`, `stg/`
 
 - `kubectl` - Kubernetes CLI
 - `jq` - JSON processing
-- `yq` (mikefarah/yq v4.49.2+) - YAML processing and path exclusions
+- `yq` (mikefarah/yq v4.x+) - YAML processing and path exclusions
 
 ## Output Formats
 
-Scripts support `--output` flag: `table` (default), `json`, `csv`. CSV output is Excel-friendly with configurable delimiter (`--csv-delimiter`) and quote character (`--csv-quote`).
+Scripts support `--output` flag: `table` (default), `json`, `csv`. CSV output features:
+
+- Configurable delimiter (`--csv-delimiter`) and quote (`--csv-quote`)
+- Inner separator for multiple keys (`--inner-separator`, default: space)
+- Excel formula escaping (values starting with `=`, `+`, `-`, `~`, `@` are prefixed with space)
+- Nested key prefixes: `~` (diff), `+` (added), `-` (missing)
+
+## Key Functions
+
+| Function                    | Purpose                                         |
+| --------------------------- | ----------------------------------------------- |
+| `compare_3way_deployment()` | Compare deployment images across sit/stg/nft    |
+| `compare_3way_configmap()`  | Compare configmap with embedded YAML parsing    |
+| `compare_3way_secret()`     | Compare secrets with base64 decode and drilling |
+| `compare_2way_hpa()`        | Compare HPA between nft/uat (incl. apiVersion)  |
+| `apply_exclusions()`        | Remove excluded paths from YAML content         |
+| `escape_excel()`            | Prefix formula-triggering characters with space |
+| `is_excluded()`             | Check if deployment should be excluded          |
 
 ## When Adding Features
 
