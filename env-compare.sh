@@ -144,7 +144,9 @@ is_excluded() {
     if [[ -z "$EXCLUDE_DEPLOYMENTS" ]]; then
         return 1
     fi
-    if [[ ",$EXCLUDE_DEPLOYMENTS," == *",$deploy_name,"* ]]; then
+    # Normalize: remove spaces around commas for matching
+    local normalized=$(echo "$EXCLUDE_DEPLOYMENTS" | sed 's/ *, */,/g')
+    if [[ ",$normalized," == *",$deploy_name,"* ]]; then
         return 0
     fi
     return 1
@@ -215,6 +217,16 @@ apply_exclusions() {
     fi
 }
 
+# Escape values that might trigger Excel formulas (prefix with space if starts with =, +, -, ~, @)
+escape_excel() {
+    local val="$1"
+    if [[ "$val" =~ ^[=+\-~@] ]]; then
+        echo " $val"
+    else
+        echo "$val"
+    fi
+}
+
 # Record a comparison result for CSV output
 record_result() {
     local name=$1
@@ -223,6 +235,15 @@ record_result() {
     local stg_value=$4
     local nft_value=$5
     local uat_value=${6:-"N/A"}
+    
+    # Escape Excel formula triggers for configmap and secret
+    if [[ "$resource" == "configmap" || "$resource" == "secret" ]]; then
+        sit_value=$(escape_excel "$sit_value")
+        stg_value=$(escape_excel "$stg_value")
+        nft_value=$(escape_excel "$nft_value")
+        uat_value=$(escape_excel "$uat_value")
+    fi
+    
     # Encode values: escape pipes for storage
     local sit_enc=$(echo "$sit_value" | sed 's/|/¦/g')
     local stg_enc=$(echo "$stg_value" | sed 's/|/¦/g')
