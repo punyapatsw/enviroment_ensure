@@ -64,10 +64,10 @@ COMPARE_RESOURCES="all"
 EXCLUDE_PATHS=""
 
 # Resource naming suffixes (matching kube-sync.sh conventions)
-SUFFIX_DEPLOYMENT="-prod"
+SUFFIX_DEPLOYMENT="-deployment-prod"
 SUFFIX_CONFIGMAP="-cm"
 SUFFIX_SECRET="-secret"
-SUFFIX_HPA="-prod"
+SUFFIX_HPA="-deployment-prod"
 
 # Valid resource types for comparison
 declare -a VALID_RESOURCES=("deployment" "configmap" "hpa" "secret")
@@ -615,10 +615,50 @@ compare_3way_configmap() {
         return 0
     fi
     
-    # If some are missing, log it
+    # If some are missing, log it and show keys from existing environments
     if [[ -n "$missing_clusters" ]]; then
         log_missing "ConfigMap '$cm_name' missing in: ${missing_clusters%,}"
-        record_result "$deploy_name" "configmap" "${data_sit:-MISSING}" "${data_stg:-MISSING}" "${data_nft:-MISSING}"
+        
+        # Determine output for each environment
+        local out_sit="MISSING" out_stg="MISSING" out_nft="MISSING"
+        
+        # Helper function to extract keys from configmap data (handles embedded YAML)
+        extract_cm_keys() {
+            local data="$1"
+            [[ -z "$data" ]] && return
+            
+            local keys=$(echo "$data" | yq e 'keys | .[]' - 2>/dev/null)
+            local result=""
+            while IFS= read -r key; do
+                [[ -z "$key" ]] && continue
+                local val=$(echo "$data" | yq e ".\"$key\"" - 2>/dev/null)
+                [[ "$val" == "null" ]] && val=""
+                
+                # For .yml/.yaml files, extract nested paths
+                if [[ "$key" == *.yml || "$key" == *.yaml ]] && [[ -n "$val" ]]; then
+                    local final_val=$(apply_exclusions "$val")
+                    local paths=$(echo "$final_val" | yq e '.. | path | join(".")' - 2>/dev/null | grep -v '^$' | sort -u)
+                    while IFS= read -r path; do
+                        [[ -z "$path" ]] && continue
+                        local pval=$(echo "$final_val" | yq e ".$path" - 2>/dev/null)
+                        # Skip maps/arrays
+                        [[ "$pval" == *$'\n'* ]] && continue
+                        [[ -n "$result" ]] && result+=", "
+                        result+="$path"
+                    done <<< "$paths"
+                else
+                    [[ -n "$result" ]] && result+=", "
+                    result+="$key"
+                fi
+            done <<< "$keys"
+            echo "$result"
+        }
+        
+        [[ -n "$cm_sit_exists" ]] && out_sit=$(extract_cm_keys "$data_sit")
+        [[ -n "$cm_stg_exists" ]] && out_stg=$(extract_cm_keys "$data_stg")
+        [[ -n "$cm_nft_exists" ]] && out_nft=$(extract_cm_keys "$data_nft")
+        
+        record_result "$deploy_name" "configmap" "$out_sit" "$out_stg" "$out_nft"
         return 1
     fi
     
@@ -626,45 +666,105 @@ compare_3way_configmap() {
     if [[ "$data_sit" != "$data_stg" || "$data_stg" != "$data_nft" ]]; then
         log_diff "ConfigMap data mismatch: $cm_name"
         
-        # Extract unique keys from all three environments (using processed data)
-        # Note: input to jq must be JSON, apply_exclusions outputs YAML/JSON compatible
-        # Ensure apply_exclusions output is handled by jq for key extraction
-        # Since apply_exclusions output comes from yq, it is YAML.
-        # We need to convert to JSON for jq usage or use yq keys.
-        # Let's use yq to get keys to be safe.
-        
+        # Extract unique keys from all three environments
         local keys_sit=$(echo "$data_sit" | yq e 'keys | .[]' - 2>/dev/null)
         local keys_stg=$(echo "$data_stg" | yq e 'keys | .[]' - 2>/dev/null)
         local keys_nft=$(echo "$data_nft" | yq e 'keys | .[]' - 2>/dev/null)
         local all_keys=$(echo -e "${keys_sit}\n${keys_stg}\n${keys_nft}" | sort -u)
         
-        local diff_sit="" diff_stg="" diff_nft=""
+        # Collect differing keys per environment
+        local diff_keys_sit="" diff_keys_stg="" diff_keys_nft=""
         
         while IFS= read -r key; do
             [[ -z "$key" ]] && continue
-            # Get values - use yq for robust extraction from YAML
-            # Ensure key is quoted for yq
-            local val_sit=$(echo "$data_sit" | yq e ".\"$key\"" -o=json - | tr -d '\n')
-            local val_stg=$(echo "$data_stg" | yq e ".\"$key\"" -o=json - | tr -d '\n')
-            local val_nft=$(echo "$data_nft" | yq e ".\"$key\"" -o=json - | tr -d '\n')
+            local val_sit=$(echo "$data_sit" | yq e ".\"$key\"" - 2>/dev/null)
+            local val_stg=$(echo "$data_stg" | yq e ".\"$key\"" - 2>/dev/null)
+            local val_nft=$(echo "$data_nft" | yq e ".\"$key\"" - 2>/dev/null)
             
             # null handling
             [[ "$val_sit" == "null" ]] && val_sit=""
             [[ "$val_stg" == "null" ]] && val_stg=""
             [[ "$val_nft" == "null" ]] && val_nft=""
 
-            # Only include keys that differ
-            if [[ "$val_sit" != "$val_stg" || "$val_stg" != "$val_nft" ]]; then
-                [[ -n "$diff_sit" ]] && diff_sit+="; "
-                [[ -n "$diff_stg" ]] && diff_stg+="; "
-                [[ -n "$diff_nft" ]] && diff_nft+="; "
-                diff_sit+="$key=$val_sit"
-                diff_stg+="$key=$val_stg"
-                diff_nft+="$key=$val_nft"
+            # Check if key ends with .yml or .yaml (embedded YAML file) -> drill into nested paths
+            if [[ "$key" == *.yml || "$key" == *.yaml ]]; then
+                # Apply exclusions to the YAML content
+                local final_sit=$(apply_exclusions "$val_sit")
+                local final_stg=$(apply_exclusions "$val_stg")
+                local final_nft=$(apply_exclusions "$val_nft")
+                
+                if [[ "$final_sit" != "$final_stg" || "$final_stg" != "$final_nft" ]]; then
+                    # Get all leaf paths from all three YAML contents
+                    local paths_sit=$(echo "$final_sit" | yq e '.. | path | join(".")' - 2>/dev/null | grep -v '^$' | sort -u)
+                    local paths_stg=$(echo "$final_stg" | yq e '.. | path | join(".")' - 2>/dev/null | grep -v '^$' | sort -u)
+                    local paths_nft=$(echo "$final_nft" | yq e '.. | path | join(".")' - 2>/dev/null | grep -v '^$' | sort -u)
+                    local all_paths=$(echo -e "${paths_sit}\n${paths_stg}\n${paths_nft}" | sort -u)
+                    
+                    while IFS= read -r path; do
+                        [[ -z "$path" ]] && continue
+                        
+                        local yq_path=".$path"
+                        local pval_sit=$(echo "$final_sit" | yq e "$yq_path" - 2>/dev/null)
+                        local pval_stg=$(echo "$final_stg" | yq e "$yq_path" - 2>/dev/null)
+                        local pval_nft=$(echo "$final_nft" | yq e "$yq_path" - 2>/dev/null)
+                        
+                        # Skip if value is a map/array (not a leaf)
+                        [[ "$pval_sit" == *$'\n'* ]] && continue
+                        [[ "$pval_stg" == *$'\n'* ]] && continue
+                        [[ "$pval_nft" == *$'\n'* ]] && continue
+                        
+                        # Normalize nulls
+                        [[ "$pval_sit" == "null" ]] && pval_sit=""
+                        [[ "$pval_stg" == "null" ]] && pval_stg=""
+                        [[ "$pval_nft" == "null" ]] && pval_nft=""
+                        
+                        # Collect differing paths with prefix
+                        if [[ "$pval_sit" != "$pval_stg" || "$pval_stg" != "$pval_nft" ]]; then
+                            local pfx_sit="~" pfx_stg="~" pfx_nft="~"
+                            [[ -z "$pval_sit" ]] && pfx_sit="-"
+                            [[ -z "$pval_stg" ]] && pfx_stg="-"
+                            [[ -z "$pval_nft" ]] && pfx_nft="-"
+                            [[ -z "$pval_stg" && -z "$pval_nft" && -n "$pval_sit" ]] && pfx_sit="+"
+                            [[ -z "$pval_sit" && -z "$pval_nft" && -n "$pval_stg" ]] && pfx_stg="+"
+                            [[ -z "$pval_sit" && -z "$pval_stg" && -n "$pval_nft" ]] && pfx_nft="+"
+                            
+                            [[ -n "$diff_keys_sit" ]] && diff_keys_sit+=", "
+                            [[ -n "$diff_keys_stg" ]] && diff_keys_stg+=", "
+                            [[ -n "$diff_keys_nft" ]] && diff_keys_nft+=", "
+                            diff_keys_sit+="${pfx_sit}${path}"
+                            diff_keys_stg+="${pfx_stg}${path}"
+                            diff_keys_nft+="${pfx_nft}${path}"
+                        fi
+                    done <<< "$all_paths"
+                    
+                    if [[ "$VERBOSE" == true ]]; then
+                        echo -e "    ${CYAN}Diff in $key (sit vs stg):${NC}"
+                        diff <(echo "$final_sit") <(echo "$final_stg") | head -10 | sed 's/^/        /' || true
+                    fi
+                fi
+            else
+                # Non-YAML keys: compare as-is with prefix notation
+                if [[ "$val_sit" != "$val_stg" || "$val_stg" != "$val_nft" ]]; then
+                    local prefix_sit="~" prefix_stg="~" prefix_nft="~"
+                    [[ -z "$val_sit" ]] && prefix_sit="-"
+                    [[ -z "$val_stg" ]] && prefix_stg="-"
+                    [[ -z "$val_nft" ]] && prefix_nft="-"
+                    # Mark as + if only this env has the key
+                    [[ -z "$val_stg" && -z "$val_nft" && -n "$val_sit" ]] && prefix_sit="+"
+                    [[ -z "$val_sit" && -z "$val_nft" && -n "$val_stg" ]] && prefix_stg="+"
+                    [[ -z "$val_sit" && -z "$val_stg" && -n "$val_nft" ]] && prefix_nft="+"
+                    
+                    [[ -n "$diff_keys_sit" ]] && diff_keys_sit+=", "
+                    [[ -n "$diff_keys_stg" ]] && diff_keys_stg+=", "
+                    [[ -n "$diff_keys_nft" ]] && diff_keys_nft+=", "
+                    diff_keys_sit+="${prefix_sit}${key}"
+                    diff_keys_stg+="${prefix_stg}${key}"
+                    diff_keys_nft+="${prefix_nft}${key}"
+                fi
             fi
         done <<< "$all_keys"
         
-        record_result "$deploy_name" "configmap" "$diff_sit" "$diff_stg" "$diff_nft"
+        record_result "$deploy_name" "configmap" "$diff_keys_sit" "$diff_keys_stg" "$diff_keys_nft"
         if [[ "$VERBOSE" == true ]]; then
             echo -e "    ${CYAN}sit vs stg:${NC}"
             diff <(echo "$data_sit") <(echo "$data_stg") | head -20 | sed 's/^/        /' || true
@@ -708,10 +808,50 @@ compare_3way_secret() {
         return 0
     fi
     
-    # If some are missing, log it
+    # If some are missing, log it and show keys from existing environments
     if [[ -n "$missing_clusters" ]]; then
         log_missing "Secret '$secret_name' missing in: ${missing_clusters%,}"
-        record_result "$deploy_name" "secret" "${data_sit:-MISSING}" "${data_stg:-MISSING}" "${data_nft:-MISSING}"
+        
+        # Determine output for each environment
+        local out_sit="MISSING" out_stg="MISSING" out_nft="MISSING"
+        
+        # Helper function to extract keys from secret data (handles config.secret.yml)
+        extract_secret_keys() {
+            local data="$1"
+            [[ -z "$data" ]] && return
+            
+            local keys=$(echo "$data" | jq -r 'keys[]' 2>/dev/null)
+            local result=""
+            while IFS= read -r key; do
+                [[ -z "$key" ]] && continue
+                local val=$(echo "$data" | jq -r ".\"$key\" // empty" 2>/dev/null)
+                
+                # For config.secret.yml, decode and extract nested paths
+                if [[ "$key" == "config.secret.yml" ]] && [[ -n "$val" ]]; then
+                    local decoded=$(echo "$val" | base64 -d 2>/dev/null)
+                    local final_val=$(apply_exclusions "$decoded")
+                    local paths=$(echo "$final_val" | yq e '.. | path | join(".")' - 2>/dev/null | grep -v '^$' | sort -u)
+                    while IFS= read -r path; do
+                        [[ -z "$path" ]] && continue
+                        local pval=$(echo "$final_val" | yq e ".$path" - 2>/dev/null)
+                        # Skip maps/arrays
+                        [[ "$pval" == *$'\n'* ]] && continue
+                        [[ -n "$result" ]] && result+=", "
+                        result+="$path"
+                    done <<< "$paths"
+                else
+                    [[ -n "$result" ]] && result+=", "
+                    result+="$key"
+                fi
+            done <<< "$keys"
+            echo "$result"
+        }
+        
+        [[ -n "$secret_sit_exists" ]] && out_sit=$(extract_secret_keys "$data_sit")
+        [[ -n "$secret_stg_exists" ]] && out_stg=$(extract_secret_keys "$data_stg")
+        [[ -n "$secret_nft_exists" ]] && out_nft=$(extract_secret_keys "$data_nft")
+        
+        record_result "$deploy_name" "secret" "$out_sit" "$out_stg" "$out_nft"
         return 1
     fi
     
@@ -722,7 +862,8 @@ compare_3way_secret() {
     local all_keys=$(echo -e "${keys_sit}\n${keys_stg}\n${keys_nft}" | sort -u)
     
     local has_diff=false
-    local diff_sit_all="" diff_stg_all="" diff_nft_all=""
+    # Collect all differing paths into comma-separated lists
+    local diff_paths_sit="" diff_paths_stg="" diff_paths_nft=""
 
     while IFS= read -r key; do
         [[ -z "$key" ]] && continue
@@ -736,41 +877,98 @@ compare_3way_secret() {
         local final_stg="$val_stg"
         local final_nft="$val_nft"
         
-        # Special handling for config.secret.yml -> DECODE + APPLY EXCLUSIONS
+        # Special handling for config.secret.yml -> DECODE + APPLY EXCLUSIONS + KEY-LEVEL DIFF
         if [[ "$key" == "config.secret.yml" ]]; then
-             if [[ -n "$val_sit" ]]; then final_sit=$(echo "$val_sit" | base64 -d 2>/dev/null | apply_exclusions -); fi
-             if [[ -n "$val_stg" ]]; then final_stg=$(echo "$val_stg" | base64 -d 2>/dev/null | apply_exclusions -); fi
-             if [[ -n "$val_nft" ]]; then final_nft=$(echo "$val_nft" | base64 -d 2>/dev/null | apply_exclusions -); fi
-        fi
-        
-        # Determine if diff exists
-        if [[ "$final_sit" != "$final_stg" || "$final_stg" != "$final_nft" ]]; then
-             has_diff=true
-             [[ -n "$diff_sit_all" ]] && diff_sit_all+="; "
-             [[ -n "$diff_stg_all" ]] && diff_stg_all+="; "
-             [[ -n "$diff_nft_all" ]] && diff_nft_all+="; "
-             
-             # If multiline (like config file), just say "DIFF", otherwise show value
-             if [[ "$key" == "config.secret.yml" ]]; then
-                  diff_sit_all+="$key=[DIFF]"
-                  diff_stg_all+="$key=[DIFF]"
-                  diff_nft_all+="$key=[DIFF]"
-                  
-                  if [[ "$VERBOSE" == true ]]; then
-                       echo -e "    ${CYAN}Diff in $key (sit vs stg):${NC}"
-                       diff <(echo "$final_sit") <(echo "$final_stg") | head -10 | sed 's/^/        /' || true
-                  fi
-             else
-                  diff_sit_all+="$key=$final_sit"
-                  diff_stg_all+="$key=$final_stg"
-                  diff_nft_all+="$key=$final_nft"
-             fi
+            if [[ -n "$val_sit" ]]; then
+                final_sit=$(echo "$val_sit" | base64 -d 2>/dev/null)
+                final_sit=$(apply_exclusions "$final_sit")
+            fi
+            if [[ -n "$val_stg" ]]; then
+                final_stg=$(echo "$val_stg" | base64 -d 2>/dev/null)
+                final_stg=$(apply_exclusions "$final_stg")
+            fi
+            if [[ -n "$val_nft" ]]; then
+                final_nft=$(echo "$val_nft" | base64 -d 2>/dev/null)
+                final_nft=$(apply_exclusions "$final_nft")
+            fi
+            
+            # If there's a difference, drill down to find which keys differ
+            if [[ "$final_sit" != "$final_stg" || "$final_stg" != "$final_nft" ]]; then
+                has_diff=true
+                
+                # Get all leaf paths from all three YAML contents
+                local paths_sit=$(echo "$final_sit" | yq e '.. | path | join(".")' - 2>/dev/null | grep -v '^$' | sort -u)
+                local paths_stg=$(echo "$final_stg" | yq e '.. | path | join(".")' - 2>/dev/null | grep -v '^$' | sort -u)
+                local paths_nft=$(echo "$final_nft" | yq e '.. | path | join(".")' - 2>/dev/null | grep -v '^$' | sort -u)
+                local all_paths=$(echo -e "${paths_sit}\n${paths_stg}\n${paths_nft}" | sort -u)
+                
+                while IFS= read -r path; do
+                    [[ -z "$path" ]] && continue
+                    
+                    local yq_path=".$path"
+                    local pval_sit=$(echo "$final_sit" | yq e "$yq_path" - 2>/dev/null)
+                    local pval_stg=$(echo "$final_stg" | yq e "$yq_path" - 2>/dev/null)
+                    local pval_nft=$(echo "$final_nft" | yq e "$yq_path" - 2>/dev/null)
+                    
+                    # Skip if value is a map/array (not a leaf)
+                    [[ "$pval_sit" == *$'\n'* ]] && continue
+                    [[ "$pval_stg" == *$'\n'* ]] && continue
+                    [[ "$pval_nft" == *$'\n'* ]] && continue
+                    
+                    # Normalize nulls
+                    [[ "$pval_sit" == "null" ]] && pval_sit=""
+                    [[ "$pval_stg" == "null" ]] && pval_stg=""
+                    [[ "$pval_nft" == "null" ]] && pval_nft=""
+                    
+                    # Collect differing paths with prefix: + = only here, - = missing here, ~ = differs
+                    if [[ "$pval_sit" != "$pval_stg" || "$pval_stg" != "$pval_nft" ]]; then
+                        local pfx_sit="~" pfx_stg="~" pfx_nft="~"
+                        [[ -z "$pval_sit" ]] && pfx_sit="-"
+                        [[ -z "$pval_stg" ]] && pfx_stg="-"
+                        [[ -z "$pval_nft" ]] && pfx_nft="-"
+                        [[ -z "$pval_stg" && -z "$pval_nft" && -n "$pval_sit" ]] && pfx_sit="+"
+                        [[ -z "$pval_sit" && -z "$pval_nft" && -n "$pval_stg" ]] && pfx_stg="+"
+                        [[ -z "$pval_sit" && -z "$pval_stg" && -n "$pval_nft" ]] && pfx_nft="+"
+                        
+                        [[ -n "$diff_paths_sit" ]] && diff_paths_sit+=", "
+                        [[ -n "$diff_paths_stg" ]] && diff_paths_stg+=", "
+                        [[ -n "$diff_paths_nft" ]] && diff_paths_nft+=", "
+                        diff_paths_sit+="${pfx_sit}${path}"
+                        diff_paths_stg+="${pfx_stg}${path}"
+                        diff_paths_nft+="${pfx_nft}${path}"
+                    fi
+                done <<< "$all_paths"
+                
+                if [[ "$VERBOSE" == true ]]; then
+                    echo -e "    ${CYAN}Diff in $key (sit vs stg):${NC}"
+                    diff <(echo "$final_sit") <(echo "$final_stg") | head -10 | sed 's/^/        /' || true
+                fi
+            fi
+        else
+            # Non-config.secret.yml keys: compare as-is
+            if [[ "$final_sit" != "$final_stg" || "$final_stg" != "$final_nft" ]]; then
+                has_diff=true
+                local pfx_sit="~" pfx_stg="~" pfx_nft="~"
+                [[ -z "$final_sit" ]] && pfx_sit="-"
+                [[ -z "$final_stg" ]] && pfx_stg="-"
+                [[ -z "$final_nft" ]] && pfx_nft="-"
+                [[ -z "$final_stg" && -z "$final_nft" && -n "$final_sit" ]] && pfx_sit="+"
+                [[ -z "$final_sit" && -z "$final_nft" && -n "$final_stg" ]] && pfx_stg="+"
+                [[ -z "$final_sit" && -z "$final_stg" && -n "$final_nft" ]] && pfx_nft="+"
+                
+                [[ -n "$diff_paths_sit" ]] && diff_paths_sit+=", "
+                [[ -n "$diff_paths_stg" ]] && diff_paths_stg+=", "
+                [[ -n "$diff_paths_nft" ]] && diff_paths_nft+=", "
+                diff_paths_sit+="${pfx_sit}${key}"
+                diff_paths_stg+="${pfx_stg}${key}"
+                diff_paths_nft+="${pfx_nft}${key}"
+            fi
         fi
     done <<< "$all_keys"
     
     if [[ "$has_diff" == true ]]; then
         log_diff "Secret data mismatch: $secret_name"
-        record_result "$deploy_name" "secret" "$diff_sit_all" "$diff_stg_all" "$diff_nft_all"
+        record_result "$deploy_name" "secret" "$diff_paths_sit" "$diff_paths_stg" "$diff_paths_nft"
         return 1
     fi
     
