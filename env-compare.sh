@@ -37,8 +37,9 @@ DEFAULT_UAT="uat"                 # UAT cluster context
 DEFAULT_EXCLUDE=""                # Comma-separated deployments to exclude
 DEFAULT_OUTPUT="table"            # Output format: table, json, csv
 DEFAULT_VERBOSE=false             # Verbose mode
-DEFAULT_CSV_DELIMITER=","         # CSV delimiter
-DEFAULT_CSV_QUOTE="'"              # CSV quote character (use ' to handle commas in values)
+DEFAULT_CSV_DELIMITER=","         # CSV column delimiter
+DEFAULT_CSV_QUOTE=""              # CSV quote character (empty = no quotes)
+DEFAULT_INNER_SEPARATOR=" "       # Separator for multiple keys within a cell (space, comma, etc.)
 
 # =============================================================================
 # GLOBALS
@@ -89,6 +90,7 @@ declare -a TABLE_RESULTS=()
 CSV_DELIMITER="${DEFAULT_CSV_DELIMITER}"
 CSV_QUOTE="${DEFAULT_CSV_QUOTE}"
 CSV_OUTPUT_FILE=""
+INNER_SEPARATOR="${DEFAULT_INNER_SEPARATOR}"
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -243,8 +245,8 @@ ${BOLD}Comparison Rules:${NC}
     secret:      sit = stg = nft
     hpa:         nft = uat
 
-${BOLD}Required Arguments:${NC}
-    --namespace, -n <namespace>  Namespace to compare
+${BOLD}Options:${NC}
+    --namespace, -n <namespace>  Namespace to compare (default: $DEFAULT_NAMESPACE)
 
 ${BOLD}Cluster Context Options:${NC}
     --sit <context>              SIT cluster context (default: sit)
@@ -260,8 +262,9 @@ ${BOLD}Options:${NC}
     --resources, -r <list>       Comma-separated list of resources to compare (default: all)
                                  Valid: deployment, configmap, secret, hpa
     --exclude-paths, -ep <paths> Comma-separated list of paths to exclude (e.g. mongo.*,key.sub)
-    --csv-delimiter <char>       CSV delimiter: ',' (default) or '|'
-    --csv-quote <char>           CSV quote character: none (default), \"'\" or '\"'
+    --csv-delimiter <char>       CSV column delimiter: ',' (default) or '|'
+    --csv-quote <char>           CSV quote character: empty (default), \"'\" or '\"'
+    --inner-separator <str>      Separator for keys within a cell (default: space)
     --csv-file <path>            Write CSV output to file
     --help, -h                   Show this help message
     --version                    Show version
@@ -355,6 +358,10 @@ parse_args() {
                 CSV_OUTPUT_FILE="$2"
                 shift 2
                 ;;
+            --inner-separator)
+                INNER_SEPARATOR="$2"
+                shift 2
+                ;;
             --help|-h)
                 show_usage
                 exit 0
@@ -375,8 +382,13 @@ parse_args() {
 validate_args() {
     local valid=true
 
+    # Use default namespace if not provided
     if [[ -z "$NAMESPACE" ]]; then
-        log_error "Missing required argument: --namespace"
+        NAMESPACE="$DEFAULT_NAMESPACE"
+    fi
+    
+    if [[ -z "$NAMESPACE" ]]; then
+        log_error "Missing required argument: --namespace (and no default set)"
         valid=false
     fi
 
@@ -393,6 +405,10 @@ validate_args() {
     if [[ -n "$CSV_QUOTE" && "$CSV_QUOTE" != "'" && "$CSV_QUOTE" != '"' ]]; then
         log_error "Invalid CSV quote: $CSV_QUOTE (must be single-quote, double-quote, or empty)"
         valid=false
+    fi
+    
+    if [[ -z "$INNER_SEPARATOR" ]]; then
+        INNER_SEPARATOR=" "
     fi
 
     if [[ "$COMPARE_RESOURCES" != "all" ]]; then
@@ -643,11 +659,11 @@ compare_3way_configmap() {
                         local pval=$(echo "$final_val" | yq e ".$path" - 2>/dev/null)
                         # Skip maps/arrays
                         [[ "$pval" == *$'\n'* ]] && continue
-                        [[ -n "$result" ]] && result+=", "
+                        [[ -n "$result" ]] && result+="$INNER_SEPARATOR"
                         result+="$path"
                     done <<< "$paths"
                 else
-                    [[ -n "$result" ]] && result+=", "
+                    [[ -n "$result" ]] && result+="$INNER_SEPARATOR"
                     result+="$key"
                 fi
             done <<< "$keys"
@@ -728,9 +744,9 @@ compare_3way_configmap() {
                             [[ -z "$pval_sit" && -z "$pval_nft" && -n "$pval_stg" ]] && pfx_stg="+"
                             [[ -z "$pval_sit" && -z "$pval_stg" && -n "$pval_nft" ]] && pfx_nft="+"
                             
-                            [[ -n "$diff_keys_sit" ]] && diff_keys_sit+=", "
-                            [[ -n "$diff_keys_stg" ]] && diff_keys_stg+=", "
-                            [[ -n "$diff_keys_nft" ]] && diff_keys_nft+=", "
+                            [[ -n "$diff_keys_sit" ]] && diff_keys_sit+="$INNER_SEPARATOR"
+                            [[ -n "$diff_keys_stg" ]] && diff_keys_stg+="$INNER_SEPARATOR"
+                            [[ -n "$diff_keys_nft" ]] && diff_keys_nft+="$INNER_SEPARATOR"
                             diff_keys_sit+="${pfx_sit}${path}"
                             diff_keys_stg+="${pfx_stg}${path}"
                             diff_keys_nft+="${pfx_nft}${path}"
@@ -754,9 +770,9 @@ compare_3way_configmap() {
                     [[ -z "$val_sit" && -z "$val_nft" && -n "$val_stg" ]] && prefix_stg="+"
                     [[ -z "$val_sit" && -z "$val_stg" && -n "$val_nft" ]] && prefix_nft="+"
                     
-                    [[ -n "$diff_keys_sit" ]] && diff_keys_sit+=", "
-                    [[ -n "$diff_keys_stg" ]] && diff_keys_stg+=", "
-                    [[ -n "$diff_keys_nft" ]] && diff_keys_nft+=", "
+                    [[ -n "$diff_keys_sit" ]] && diff_keys_sit+="$INNER_SEPARATOR"
+                    [[ -n "$diff_keys_stg" ]] && diff_keys_stg+="$INNER_SEPARATOR"
+                    [[ -n "$diff_keys_nft" ]] && diff_keys_nft+="$INNER_SEPARATOR"
                     diff_keys_sit+="${prefix_sit}${key}"
                     diff_keys_stg+="${prefix_stg}${key}"
                     diff_keys_nft+="${prefix_nft}${key}"
@@ -836,11 +852,11 @@ compare_3way_secret() {
                         local pval=$(echo "$final_val" | yq e ".$path" - 2>/dev/null)
                         # Skip maps/arrays
                         [[ "$pval" == *$'\n'* ]] && continue
-                        [[ -n "$result" ]] && result+=", "
+                        [[ -n "$result" ]] && result+="$INNER_SEPARATOR"
                         result+="$path"
                     done <<< "$paths"
                 else
-                    [[ -n "$result" ]] && result+=", "
+                    [[ -n "$result" ]] && result+="$INNER_SEPARATOR"
                     result+="$key"
                 fi
             done <<< "$keys"
@@ -930,9 +946,9 @@ compare_3way_secret() {
                         [[ -z "$pval_sit" && -z "$pval_nft" && -n "$pval_stg" ]] && pfx_stg="+"
                         [[ -z "$pval_sit" && -z "$pval_stg" && -n "$pval_nft" ]] && pfx_nft="+"
                         
-                        [[ -n "$diff_paths_sit" ]] && diff_paths_sit+=", "
-                        [[ -n "$diff_paths_stg" ]] && diff_paths_stg+=", "
-                        [[ -n "$diff_paths_nft" ]] && diff_paths_nft+=", "
+                        [[ -n "$diff_paths_sit" ]] && diff_paths_sit+="$INNER_SEPARATOR"
+                        [[ -n "$diff_paths_stg" ]] && diff_paths_stg+="$INNER_SEPARATOR"
+                        [[ -n "$diff_paths_nft" ]] && diff_paths_nft+="$INNER_SEPARATOR"
                         diff_paths_sit+="${pfx_sit}${path}"
                         diff_paths_stg+="${pfx_stg}${path}"
                         diff_paths_nft+="${pfx_nft}${path}"
@@ -956,9 +972,9 @@ compare_3way_secret() {
                 [[ -z "$final_sit" && -z "$final_nft" && -n "$final_stg" ]] && pfx_stg="+"
                 [[ -z "$final_sit" && -z "$final_stg" && -n "$final_nft" ]] && pfx_nft="+"
                 
-                [[ -n "$diff_paths_sit" ]] && diff_paths_sit+=", "
-                [[ -n "$diff_paths_stg" ]] && diff_paths_stg+=", "
-                [[ -n "$diff_paths_nft" ]] && diff_paths_nft+=", "
+                [[ -n "$diff_paths_sit" ]] && diff_paths_sit+="$INNER_SEPARATOR"
+                [[ -n "$diff_paths_stg" ]] && diff_paths_stg+="$INNER_SEPARATOR"
+                [[ -n "$diff_paths_nft" ]] && diff_paths_nft+="$INNER_SEPARATOR"
                 diff_paths_sit+="${pfx_sit}${key}"
                 diff_paths_stg+="${pfx_stg}${key}"
                 diff_paths_nft+="${pfx_nft}${key}"
